@@ -9,3 +9,7 @@ signin.log
 qoder_signin.log
 # 多账号凭据快照：本机登录凭据副本，绝不能提交
 accounts/
+
+# 积分账本：含本机余额与消费轨迹，属于个人运行数据
+credit-ledger.jsonl
+credit-ledger.bak

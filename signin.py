@@ -36,6 +36,7 @@ WORKBUDDY_AUTH_FILE 指定。任何模式下都不会打印令牌，可安全分
   python signin.py silent-growth  # silent-poll 的旧名，行为完全相同（老计划任务仍可用）
   python signin.py doctor         # 离线检查凭据格式与运行时能力，不解密、不联网
   python signin.py status         # 仅查签到状态（调试）
+  python signin.py balance        # 积分账本：余额、每笔到期时间、即将过期的份额
   python signin.py claim          # 仅领取签到（调试，幂等）
   python signin.py all            # 查签到状态 + 领取（调试）
 
@@ -2133,6 +2134,55 @@ def _fetch_remaining_credits(headers, endpoint):
     return None
 
 
+def run_balance(headers, endpoint):
+    """积分账本：余额明细、每笔到期时间、即将过期的份额。
+
+    为什么单独走这个函数而不是复用 _fetch_remaining_credits：
+    后者只取 summary 的 TotalCredits 一个总数，不含任何到期信息。要看"哪一份
+    快到期了"必须查 get-user-resource-free-packages 的批次明细。这段逻辑放在
+    credit_ledger 模块里，本函数只做编排：取数 → 汇总 → 记账 → 汇报。
+
+    记账失败不影响返回：这是只读查询，不该因为写不了文件就报错。
+    """
+    try:
+        import credit_ledger
+    except ImportError as e:
+        return 1, {"result": "ERROR",
+                   "report": "缺少 credit_ledger 模块（%s）；请确认它与 signin.py 同目录" % e,
+                   "needs_attention": True}
+
+    batches, err = credit_ledger.fetch_batches(post, headers, endpoint)
+    if err:
+        return 1, {"result": "BALANCE_ERROR", "report": err, "needs_attention": True}
+
+    summary = credit_ledger.summarize(batches)
+    report = credit_ledger.format_report(summary, batches)
+
+    # 记一笔到账本，便于之后回看"什么时候掉了多少分"
+    ledger = credit_ledger.ledger_path(base_dir=os.path.dirname(os.path.abspath(__file__)))
+    record = credit_ledger.build_ledger_record(summary, batches, trigger="balance")
+    if credit_ledger.append_ledger(ledger, record):
+        record["ledger"] = ledger
+    else:
+        record = None
+
+    out = {
+        "result": "BALANCE",
+        "report": report,
+        "total_remaining": summary["total_remaining"],
+        "batch_count": summary["batch_count"],
+        "expiring_soon_total": summary["expiring_total"],
+        "soonest": summary["soonest"],
+        "expiring_soon": summary["expiring_soon"],
+        "by_expiry_date": credit_ledger.group_by_expiry(batches),
+        "batches": batches,
+        "needs_attention": False,
+    }
+    if record:
+        out["ledger_file"] = ledger
+    return 0, out
+
+
 def run_growth(headers, endpoint):
     """成长中心自动化：领旅行礼物→多端任务→等级任务→礼包补偿→活动领奖→补登→连登兑换→开盲盒→能量开 Buddy→派出→汇报。
 
@@ -2962,11 +3012,53 @@ def run_daily(headers, endpoint):
         code = gcode
     out["needs_attention"] = code != 0
     quiet = out.get("result") in ("ALREADY", "INACTIVE") and bool(gout.get("idle"))
+    # 记一笔积分账本，让「什么时候掉了多少分、哪份快到期」有轨迹可查。
+    # 必须放在 quiet 判定之后：记账不该改变某一轮要不要落盘的决定。
+    _record_balance_snapshot(headers, endpoint, trigger="daily")
     return code, out, quiet
 
 
+def _record_balance_snapshot(headers, endpoint, trigger="daily"):
+    """静默记录一次积分账本，返回 'written' / 'skipped' / 'failed'。
+
+    三态而不是布尔：'skipped'（同小时已有记录）和 'failed'（网络或写盘出错）
+    是两回事，混成一个 False 就分不清「本来就不该记」和「该记却没记成」，
+    排查时只能靠猜。
+
+    定时任务每天跑很多轮，重复记账不值钱——账本按小时去重：同一小时内只留一条，
+    这样一天最多 24 条，既能看出掉分时刻，又不会把文件撑爆。
+    """
+    try:
+        import credit_ledger
+        batches, err = credit_ledger.fetch_batches(post, headers, endpoint)
+        if err:
+            return "failed"
+        summary = credit_ledger.summarize(batches)
+        path = credit_ledger.ledger_path(base_dir=os.path.dirname(os.path.abspath(__file__)))
+        hour_key = datetime.now().strftime("%Y-%m-%d %H")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for line in reversed(f.readlines()[-20:]):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        prev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if str(prev.get("ts", "")).startswith(hour_key):
+                        return "skipped"
+                    break
+        except OSError:
+            pass
+        record = credit_ledger.build_ledger_record(summary, batches, trigger=trigger)
+        return "written" if credit_ledger.append_ledger(path, record) else "failed"
+    except Exception:
+        return "failed"
+
+
 KNOWN_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth",
-                 "status", "claim", "all", "doctor",
+                 "status", "claim", "all", "doctor", "balance",
                  "accounts", "bind", "use", "unbind", "help")
 # 账号管理命令：只操作账号清单，不联网。
 ACCOUNT_ACTIONS = ("accounts", "bind", "use", "unbind")
@@ -3114,6 +3206,11 @@ def _dispatch(action, headers, endpoint):
     if action == "growth":
         code, out = run_growth(headers, endpoint)
         out["needs_attention"] = code != 0
+        return code, out, False, []
+
+    if action == "balance":
+        # 只读命令：不参与签到决策，也不持运行锁
+        code, out = run_balance(headers, endpoint)
         return code, out, False, []
 
     # 以下为交互式调试命令，输出原始返回。走 emit 而非 print，这样非法配置的
